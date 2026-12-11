@@ -1,0 +1,42 @@
+name: jusnity-lab-d60-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_cms
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_cms"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://cms_app:cms_app_demo_pass@db:5432/lab_cms
+    volumes:
+      # 公開ディレクトリ全体を書き込み可能なボリュームとして共有している
+      - site_data:/srv/site
+    depends_on:
+      db:
+        condition: service_healthy
+    # 設定漏れ：ゲートウェイを経由しないアプリ直通ポートがホスト側に開いたままになっている
+    ports:
+      - "127.0.0.1:${LAB_DIRECT_PORT:-21221}:8000"
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+    ports:
+      - "127.0.0.1:${LAB_PORT:-21220}:8080"
+
+volumes:
+  site_data:
