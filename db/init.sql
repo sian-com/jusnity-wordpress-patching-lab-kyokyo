@@ -1,7 +1,8 @@
 -- 教材用の架空データ（実在の組織・人物・連絡先とは無関係）
--- main ブランチ：アプリ接続ロールが SUPERUSER のまま、他システムの台帳表と同じDBに同居している
+-- solution ブランチ：アプリ接続ロールを非スーパーユーザーの最小権限にし、同居台帳を参照させない
 
-CREATE ROLE cms_app LOGIN SUPERUSER PASSWORD 'cms_app_demo_pass';
+-- 非スーパーユーザーのアプリ接続ロール
+CREATE ROLE cms_app LOGIN PASSWORD 'cms_app_demo_pass';
 
 CREATE TABLE cms_authors (
     author_id    INTEGER PRIMARY KEY,
@@ -23,7 +24,6 @@ CREATE TABLE cms_api_tokens (
     role      TEXT NOT NULL CHECK (role IN ('editor', 'subscriber'))
 );
 
--- 検知・調査のためのセキュリティイベント表（main ではアプリから一切書き込まれない）
 CREATE TABLE cms_security_events (
     event_id        SERIAL PRIMARY KEY,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -34,7 +34,7 @@ CREATE TABLE cms_security_events (
     http_status     INTEGER NOT NULL
 );
 
--- 同じDBに同居する「別システム」の台帳（CMS は本来参照する必要がない）
+-- 同じDBに同居する「別システム」の台帳（CMS からは参照させない）
 CREATE TABLE lab_internal_registry (
     entry_id      INTEGER PRIMARY KEY,
     system_name   TEXT NOT NULL,
@@ -62,3 +62,14 @@ INSERT INTO cms_api_tokens (token, author_id, role) VALUES
 INSERT INTO lab_internal_registry (entry_id, system_name, contact_name, contact_phone) VALUES
     (1, 'demo_student_portal', '佐藤 花子', '090-0000-0041'),
     (2, 'demo_mail_relay', '鈴木 一郎', '090-0000-0042');
+
+-- 最小権限：既定の PUBLIC 権限を剥がし、必要なものだけ cms_app へ付与する
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO cms_app;
+
+-- 読み取りは公開判定・認証・記事のみ（同居台帳 lab_internal_registry は付与しない）
+GRANT SELECT ON cms_posts, cms_authors, cms_api_tokens TO cms_app;
+-- 監査記録は追記のみ（既存行の変更・削除・読み取りは与えない）
+GRANT INSERT ON cms_security_events TO cms_app;
+GRANT USAGE ON SEQUENCE cms_security_events_event_id_seq TO cms_app;

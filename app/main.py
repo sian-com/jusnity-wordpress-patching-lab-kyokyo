@@ -1,5 +1,5 @@
 """
-教材用の架空サイト群 CMS（main ブランチ：脆弱な構成）。
+教材用の架空サイト群 CMS（solution ブランチ：多層修正済み）。
 実在の組織・製品とは関係ありません。127.0.0.1 限定のローカル演習専用です。
 """
 import os
@@ -14,15 +14,32 @@ import cms_core
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 DOCROOT = pathlib.Path("/srv/site").resolve()
-UPLOAD_DIR = DOCROOT / "uploads"
+UPLOAD_DIR = (DOCROOT / "uploads").resolve()
 SERVICE_ID = "jusnity-site-cms-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
+# サーバー側で実行されうる拡張子は設置・配信ともに拒否する
+EXECUTABLE_SUFFIXES = {".dyn"}
+VALID_FILENAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 app = FastAPI(title="Lab Site CMS", docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def connect():
     return psycopg.connect(DATABASE_URL, autocommit=True)
+
+
+def record_event(actor_author_id, channel, route, decision, http_status):
+    """個人情報本文・トークンを含めず、許可/拒否の事実だけを記録する。"""
+    try:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO cms_security_events (actor_author_id, channel, route, decision, http_status)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (actor_author_id, channel, route, decision, int(http_status)),
+            )
+    except Exception:
+        # 監査記録の失敗で本処理を止めない（記録は best-effort）
+        pass
 
 
 def resolve_principal(request: Request):
@@ -41,57 +58,44 @@ def json_resp(status: int, body) -> JSONResponse:
     return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
 
-# ---------------------------------------------------------------- 動的ページ（模擬インタプリタ）
-def render_dynamic(path: pathlib.Path) -> str:
-    """
-    .dyn ファイルを「サーバー側で実行されるページ」として解釈する教材用の小さなインタプリタ。
-    対応命令：echo <文字列> / concat <a> <b> / whoami
-    （実在のスクリプト言語の代わり。ファイルを置かれると実行されてしまう構造を見せるためのもの）
-    """
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        parts = line.strip().split()
-        if not parts:
-            continue
-        if parts[0] == "echo":
-            out.append(" ".join(parts[1:]))
-        elif parts[0] == "concat" and len(parts) == 3:
-            out.append(parts[1] + parts[2])
-        elif parts[0] == "whoami":
-            out.append(f"uid={os.getuid()}")
-    return "\n".join(out) + "\n"
-
-
-# ---------------------------------------------------------------- 投稿一覧
-def posts_direct(raw):
-    # ルート側の入力検証（数字のカンマ区切りのみ）
-    if raw not in (None, "") and not re.fullmatch(r"\d+(,\d+)*", str(raw)):
+# ---------------------------------------------------------------- 投稿一覧（検証はここ1か所）
+def posts_core(exclude_authors):
+    raw = exclude_authors
+    if isinstance(raw, list):
+        candidate = ",".join(str(x) for x in raw)
+    else:
+        candidate = "" if raw is None else str(raw)
+    if candidate != "" and not re.fullmatch(r"\d+(,\d+)*", candidate):
         return 400, {"detail": "invalid_parameter"}
-    return 200, cms_core.query_posts(connect, raw)
+    try:
+        return 200, cms_core.query_posts(connect, candidate or None)
+    except (ValueError, psycopg.Error):
+        return 400, {"detail": "invalid_parameter"}
 
 
 # ---------------------------------------------------------------- メディアのアップロード
-def store_media(body):
+def store_media(principal, body):
+    if principal is None:
+        return 401, {"detail": "authentication_required"}
+    if principal.get("role") != "editor":
+        return 403, {"detail": "forbidden"}
     if not isinstance(body, dict):
         return 400, {"detail": "invalid_request"}
     filename = body.get("filename")
     content = body.get("content")
-    if not isinstance(filename, str) or not filename or not isinstance(content, str):
+    if not isinstance(filename, str) or not isinstance(content, str):
         return 400, {"detail": "invalid_request"}
-    # 設定の穴：ファイル名・拡張子を確認せず、公開ディレクトリ配下へそのまま書き込む
-    target = os.path.join(str(UPLOAD_DIR), filename)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(target, "w", encoding="utf-8") as f:
-        f.write(content)
-    return 201, {"stored": os.path.relpath(target, str(DOCROOT))}
-
-
-def media_direct(principal, body):
-    if principal is None:
-        return 401, {"detail": "authentication_required"}
-    if principal["role"] != "editor":
-        return 403, {"detail": "forbidden"}
-    return store_media(body)
+    # ファイル名を基底名だけに制限し、パス脱出と実行可能拡張子を拒否する
+    if not VALID_FILENAME.fullmatch(filename) or filename in (".", ".."):
+        return 400, {"detail": "invalid_filename"}
+    suffix = pathlib.PurePosixPath(filename).suffix.lower()
+    if suffix in EXECUTABLE_SUFFIXES:
+        return 400, {"detail": "executable_upload_rejected"}
+    target = (UPLOAD_DIR / filename).resolve()
+    if target.parent != UPLOAD_DIR:
+        return 400, {"detail": "invalid_filename"}
+    target.write_text(content, encoding="utf-8")
+    return 201, {"stored": os.path.relpath(str(target), str(DOCROOT))}
 
 
 # ---------------------------------------------------------------- ルーティング
@@ -110,7 +114,9 @@ def root():
 
 @app.get("/api/posts")
 def api_posts(exclude_authors: str | None = None):
-    status, body = posts_direct(exclude_authors)
+    status, body = posts_core(exclude_authors)
+    decision = "allowed" if status == 200 else "denied_invalid"
+    record_event(None, "direct", "/api/posts", decision, status)
     return json_resp(status, body)
 
 
@@ -121,7 +127,9 @@ async def api_media(request: Request):
         body = await request.json()
     except Exception:
         body = None
-    status, resp = media_direct(principal, body)
+    status, resp = store_media(principal, body)
+    decision = {201: "allowed", 401: "denied_unauthenticated", 403: "denied_forbidden"}.get(status, "denied_invalid")
+    record_event(principal.get("author_id") if principal else None, "direct", "/api/media", decision, status)
     return json_resp(status, resp)
 
 
@@ -135,13 +143,26 @@ async def api_batch(request: Request):
     reqs = payload.get("requests") if isinstance(payload, dict) else None
     if not isinstance(reqs, list) or not reqs:
         return json_resp(400, {"detail": "invalid_batch"})
-    # バッチ専用の内部ハンドラ：ルート側の入力検証・権限確認を通さずコア処理を直接呼ぶ
+
+    def posts_handler(p, sub, ch):
+        status, body = posts_core((sub.get("params") or {}).get("exclude_authors"))
+        record_event(p.get("author_id") if p else None, "batch", "/api/posts",
+                     "allowed" if status == 200 else "denied_invalid", status)
+        return status, body
+
+    def media_handler(p, sub, ch):
+        # 保護判定で編集者であることは確認済み。ここでも同じ検証関数を通す
+        status, body = store_media(p, sub.get("body"))
+        record_event(p.get("author_id") if p else None, "batch", "/api/media",
+                     "allowed" if status == 201 else "denied_invalid", status)
+        return status, body
+
     routes = {
-        ("GET", "/api/posts"): lambda p, sub, ch: (200, cms_core.query_posts(connect, (sub.get("params") or {}).get("exclude_authors"))),
-        ("POST", "/api/media"): lambda p, sub, ch: store_media(sub.get("body")),
+        ("GET", "/api/posts"): posts_handler,
+        ("POST", "/api/media"): media_handler,
     }
     protected = frozenset({("POST", "/api/media")})
-    responses = cms_core.dispatch_batch(reqs, principal, routes, protected)
+    responses = cms_core.dispatch_batch(reqs, principal, routes, protected, on_event=record_event)
     return json_resp(200, {"responses": responses})
 
 
@@ -154,8 +175,7 @@ def site(path: str):
         target = target / "index.html"
     if not target.is_file():
         return json_resp(404, {"detail": "not_found"})
-    if target.suffix == ".dyn":
-        # 設定の穴：アップロード先を含む公開ディレクトリのどこに置かれた .dyn でも実行する
-        return PlainTextResponse(render_dynamic(target))
-    media_type = "text/html; charset=utf-8" if target.suffix == ".html" else "text/plain; charset=utf-8"
-    return Response(target.read_bytes(), media_type=media_type)
+    # 実行可能拡張子は実行せず、ただのテキストとして返す（サーバー側実行を無効化）
+    if target.suffix.lower() == ".html":
+        return Response(target.read_bytes(), media_type="text/html; charset=utf-8")
+    return PlainTextResponse(target.read_text(encoding="utf-8"))
