@@ -18,12 +18,25 @@ def canonical_path(raw) -> str:
 
 def query_posts(connect, exclude_authors=None):
     """公開済み記事を返す。exclude_authors は投稿者IDの配列（またはカンマ区切り文字列）。"""
-    if isinstance(exclude_authors, str):
-        exclude_authors = [x for x in exclude_authors.split(",") if x != ""]
+    if exclude_authors is None or exclude_authors == "":
+        raw_list = []
+    elif isinstance(exclude_authors, str):
+        raw_list = [x for x in exclude_authors.split(",") if x != ""]
+    elif isinstance(exclude_authors, (list, tuple)):
+        raw_list = list(exclude_authors)
+    else:
+        raise ValueError("exclude_authors must be a list or comma-separated string")
+
     ids = []
-    for x in (exclude_authors or []):
+    for x in raw_list:
+        if isinstance(x, bool):
+            raise ValueError("boolean is not a valid author_id")
         # 整数以外は受け付けない（SQLへ渡る前に弾く）
-        ids.append(int(x))
+        val = int(x)
+        if val < 0:
+            raise ValueError("author_id must be non-negative")
+        ids.append(val)
+
     sql = "SELECT post_id, author_id, title FROM cms_posts WHERE status = 'publish'"
     params = []
     if ids:
@@ -44,9 +57,12 @@ def dispatch_batch(requests, principal, routes, protected=frozenset(), on_event=
     routes:    {(method, canonical_path): handler(principal, sub, channel) -> (status, body)}
     protected: 編集者ログインが必要な (method, canonical_path) の集合
     """
+    actor_id = principal.get("author_id") if isinstance(principal, dict) else None
     responses = []
     for sub in list(requests)[:MAX_BATCH]:
         if not isinstance(sub, dict):
+            if on_event:
+                on_event(actor_id, "batch", "/api/batch", "denied_invalid", 400)
             responses.append({"status": 400, "body": {"detail": "invalid_subrequest"}})
             continue
         method = str(sub.get("method", "GET")).upper()
@@ -60,16 +76,21 @@ def dispatch_batch(requests, principal, routes, protected=frozenset(), on_event=
                 continue
             if principal.get("role") != "editor":
                 if on_event:
-                    on_event(principal.get("author_id"), "batch", path, "denied_forbidden", 403)
+                    on_event(actor_id, "batch", path, "denied_forbidden", 403)
                 responses.append({"status": 403, "body": {"detail": "forbidden"}})
                 continue
         handler = routes.get(key)
         if handler is None:
+            if on_event:
+                # 任意の未登録パス本文を監査表へ直接入れず、固定ルート名で記録する
+                on_event(actor_id, "batch", "/api/batch", "denied_not_found", 404)
             responses.append({"status": 404, "body": {"detail": "unknown_route"}})
             continue
         try:
             status, body = handler(principal, sub, "batch")
         except Exception:
+            if on_event:
+                on_event(actor_id, "batch", path, "denied_error", 500)
             status, body = 500, {"detail": "core_error"}
         responses.append({"status": status, "body": body})
     return responses

@@ -22,7 +22,8 @@ services:
     environment:
       DATABASE_URL: postgresql://cms_app:cms_app_demo_pass@db:5432/lab_cms
     volumes:
-      - site_data:/srv/site
+      # 公開ルート全体ではなくアップロード先のみを書き込み可能なボリュームにする
+      - uploads_data:/srv/site/uploads
     depends_on:
       db:
         condition: service_healthy
@@ -45,7 +46,7 @@ services:
       - frontend
 
 volumes:
-  site_data:
+  uploads_data:
 
 networks:
   frontend:

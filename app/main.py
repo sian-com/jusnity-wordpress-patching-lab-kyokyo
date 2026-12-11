@@ -8,7 +8,7 @@ import re
 
 import psycopg
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 import cms_core
 
@@ -17,9 +17,10 @@ DOCROOT = pathlib.Path("/srv/site").resolve()
 UPLOAD_DIR = (DOCROOT / "uploads").resolve()
 SERVICE_ID = "jusnity-site-cms-lab"
 VARIANT = "hardened-solution"
-# サーバー側で実行されうる拡張子は設置・配信ともに拒否する
-EXECUTABLE_SUFFIXES = {".dyn"}
-VALID_FILENAME = re.compile(r"^[A-Za-z0-9._-]+$")
+# サーバー側で実行されうる拡張子は設置・配信ともに拒否し、アップロードは安全な拡張子のみ許可する
+EXECUTABLE_SUFFIXES = frozenset({".dyn"})
+ALLOWED_UPLOAD_SUFFIXES = frozenset({".txt", ".csv", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"})
+VALID_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 app = FastAPI(title="Lab Site CMS", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -85,12 +86,14 @@ def store_media(principal, body):
     content = body.get("content")
     if not isinstance(filename, str) or not isinstance(content, str):
         return 400, {"detail": "invalid_request"}
-    # ファイル名を基底名だけに制限し、パス脱出と実行可能拡張子を拒否する
-    if not VALID_FILENAME.fullmatch(filename) or filename in (".", ".."):
+    # ファイル名を基底名だけに制限し、パス脱出・実行可能拡張子・HTML 等の未許可拡張子を拒否する
+    if not VALID_FILENAME.fullmatch(filename) or ".." in filename:
         return 400, {"detail": "invalid_filename"}
     suffix = pathlib.PurePosixPath(filename).suffix.lower()
     if suffix in EXECUTABLE_SUFFIXES:
         return 400, {"detail": "executable_upload_rejected"}
+    if suffix not in ALLOWED_UPLOAD_SUFFIXES:
+        return 400, {"detail": "unsupported_file_type"}
     target = (UPLOAD_DIR / filename).resolve()
     if target.parent != UPLOAD_DIR:
         return 400, {"detail": "invalid_filename"}
@@ -113,10 +116,11 @@ def root():
 
 
 @app.get("/api/posts")
-def api_posts(exclude_authors: str | None = None):
+def api_posts(request: Request, exclude_authors: str | None = None):
+    principal = resolve_principal(request)
     status, body = posts_core(exclude_authors)
     decision = "allowed" if status == 200 else "denied_invalid"
-    record_event(None, "direct", "/api/posts", decision, status)
+    record_event(principal.get("author_id") if principal else None, "direct", "/api/posts", decision, status)
     return json_resp(status, body)
 
 
@@ -136,16 +140,22 @@ async def api_media(request: Request):
 @app.post("/api/batch")
 async def api_batch(request: Request):
     principal = resolve_principal(request)
+    actor_id = principal.get("author_id") if principal else None
     try:
         payload = await request.json()
     except Exception:
         payload = None
     reqs = payload.get("requests") if isinstance(payload, dict) else None
     if not isinstance(reqs, list) or not reqs:
+        record_event(actor_id, "batch", "/api/batch", "denied_invalid", 400)
         return json_resp(400, {"detail": "invalid_batch"})
 
     def posts_handler(p, sub, ch):
-        status, body = posts_core((sub.get("params") or {}).get("exclude_authors"))
+        params = sub.get("params")
+        if params is not None and not isinstance(params, dict):
+            record_event(p.get("author_id") if p else None, "batch", "/api/posts", "denied_invalid", 400)
+            return 400, {"detail": "invalid_parameter"}
+        status, body = posts_core((params or {}).get("exclude_authors"))
         record_event(p.get("author_id") if p else None, "batch", "/api/posts",
                      "allowed" if status == 200 else "denied_invalid", status)
         return status, body
@@ -153,8 +163,8 @@ async def api_batch(request: Request):
     def media_handler(p, sub, ch):
         # 保護判定で編集者であることは確認済み。ここでも同じ検証関数を通す
         status, body = store_media(p, sub.get("body"))
-        record_event(p.get("author_id") if p else None, "batch", "/api/media",
-                     "allowed" if status == 201 else "denied_invalid", status)
+        decision = {201: "allowed", 401: "denied_unauthenticated", 403: "denied_forbidden"}.get(status, "denied_invalid")
+        record_event(p.get("author_id") if p else None, "batch", "/api/media", decision, status)
         return status, body
 
     routes = {
@@ -171,11 +181,32 @@ def site(path: str):
     target = (DOCROOT / path).resolve()
     if target != DOCROOT and DOCROOT not in target.parents:
         return json_resp(404, {"detail": "not_found"})
+    if target == UPLOAD_DIR:
+        return json_resp(404, {"detail": "not_found"})
     if target.is_dir():
         target = target / "index.html"
     if not target.is_file():
         return json_resp(404, {"detail": "not_found"})
-    # 実行可能拡張子は実行せず、ただのテキストとして返す（サーバー側実行を無効化）
-    if target.suffix.lower() == ".html":
-        return Response(target.read_bytes(), media_type="text/html; charset=utf-8")
-    return PlainTextResponse(target.read_text(encoding="utf-8"))
+    suffix = target.suffix.lower()
+    # サーバー側で実行されうる拡張子は設置・配信ともに拒否する
+    if suffix in EXECUTABLE_SUFFIXES:
+        return json_resp(403, {"detail": "forbidden"})
+    # uploads/ 配下は HTML 等として解釈させず、安全なテキスト／ダウンロードとして配信する
+    if UPLOAD_DIR in target.parents:
+        media_type = "text/plain; charset=utf-8" if suffix in {".txt", ".csv"} else "application/octet-stream"
+        disp = f'attachment; filename="{target.name}"' if VALID_FILENAME.fullmatch(target.name) else "attachment"
+        return Response(
+            target.read_bytes(),
+            media_type=media_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+                "Content-Disposition": disp,
+            },
+        )
+    media_type = "text/html; charset=utf-8" if suffix == ".html" else "text/plain; charset=utf-8"
+    return Response(
+        target.read_bytes(),
+        media_type=media_type,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )

@@ -68,8 +68,8 @@ REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO cms_app;
 
--- 読み取りは公開判定・認証・記事のみ（同居台帳 lab_internal_registry は付与しない）
-GRANT SELECT ON cms_posts, cms_authors, cms_api_tokens TO cms_app;
+-- 読み取りは公開記事・認証トークンのみ（同居台帳 lab_internal_registry および未使用の cms_authors は付与しない）
+GRANT SELECT ON cms_posts, cms_api_tokens TO cms_app;
 -- 監査記録は追記のみ（既存行の変更・削除・読み取りは与えない）
 GRANT INSERT ON cms_security_events TO cms_app;
 GRANT USAGE ON SEQUENCE cms_security_events_event_id_seq TO cms_app;

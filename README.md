@@ -17,19 +17,19 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ** | 不具合の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ** | 不具合の再現と、人またはAIエージェントによる多層修正の練習（`git checkout main` で演習） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** | 修正後の答え合わせ用（`./scripts/verify_fixed.sh` で4層を検証） |
 
-## 構成図（`main` ブランチ）
+## 構成図（`solution` ブランチ：多層修正済み）
 
 ```text
 [クライアント]
-   ├──(通常)────────▶ [Nginx :21220] ──▶ [App(CMS) :8000] ──▶ [PostgreSQL]
-   │    ・/api/batch のサブ要求が、ルート側の入力検証と編集者権限チェックを別解釈ですり抜ける（CMSコアの弱点）
-   │    ・/api/media がファイル名・拡張子を確認せず公開ディレクトリへ書き込み、.dyn はどこに置かれてもサーバー側で実行される
-   │    ・アプリは root で動作し、アップロードが uploads/ の外へ脱出できる（侵入用ファイル設置の構造）
-   │    ・cms_security_events に許可・拒否のいずれも記録されない
-   └──(直通ポート漏れ)─▶ [App直通 :21221] / [過大権限DBロール cms_app (SUPERUSER)：同居する別システムの台帳も読める]
+   └──(127.0.0.1:21220 のみ)──▶ [Nginx(frontend)] ──▶ [App(CMS) :8000 (frontend/backend)] ──▶ [PostgreSQL(backend internal)]
+        ・/api/batch と直通ルートが同一のパス正規化・入力検証・編集者権限チェックとパラメータ化クエリを共有
+        ・/api/media は uploads/ 配下・安全な許可拡張子のみ受け入れ、.dyn の設置・配信および uploads/ 配下の HTML 解釈を遮断
+        ・アプリは非 root (appuser) で動作し、書き込み可能先を /srv/site/uploads のみに限定（/app・公開ルート本体は書込不可）
+        ・直通ポート (:21221) を閉鎖、DB ロール cms_app は非スーパーユーザー最小権限（lab_internal_registry・cms_authors 参照不可）
+        ・cms_security_events に直通・バッチ双方の許可／拒否を個人情報本文・トークンなしで記録
 ```
 
 ## 公式発表の事実と教材用に創作した実装の境界
@@ -51,33 +51,32 @@
 - **コマンド**：`curl`、`bash`、`python3`
 - **ポート変更**：環境変数 `LAB_PORT`（既定 `21220`）と `LAB_DIRECT_PORT`（既定 `21221`）で変更できます（`.env` ではなくシェル環境変数で Compose とスクリプトの双方に渡してください）。
 
-## 演習の手順
+## 検証と演習の手順
 
-### 1. 脆弱構成を起動して不具合を再現する
+### 1. 修正済み構成（`solution` ブランチ）を起動して検証する
 
 ```bash
 docker compose up -d --build
-./scripts/reproduce.sh
+./scripts/verify_fixed.sh
+docker compose down -v
 ```
 
-### 2. 4つの層を修正する
+### 2. 4つの層で実装している修正内容
 
-1. **CMSコア層（ルート解釈の食い違い＋SQLインジェクション）**：`/api/batch` のサブ要求が、直通ルートと同じ入力検証・編集者権限チェックを必ず通るようにし、`cms_core.query_posts` の `exclude_authors` をプレースホルダ（パラメータ化クエリ）で安全に渡すこと。保護対象ルートへの未認証サブ要求は拒否すること。
-2. **構成・設置封じ込め層**：`/api/media` がアップロードを `uploads/` 配下に限定し（パス脱出を拒否）、安全な拡張子のみを許可してサーバー側で実行されうる拡張子（`.dyn`）や HTML 等の設置・直接解釈を防ぐこと。公開ディレクトリは実行用途と分離し、置かれたファイルがサーバー側で実行されないようにすること。
-3. **構成・DB最小権限層**：`docker-compose.yml` のアプリ直通ポート（`:21221`）を閉じてゲートウェイ経由（`:21220`）のみとし、アプリコンテナを非 root ユーザーで動かして書き込み可能先を `uploads/` のみに限定すること。さらに `db/init.sql` のアプリ接続ロールから `SUPERUSER` と同居台帳 `lab_internal_registry` への参照権・不要な書き込み権を剥奪して最小権限にすること。
-4. **運用・監査記録層**：一覧・バッチ・アップロードの許可／拒否の両方について、個人情報本文やトークンを含めずに `cms_security_events` テーブルへ記録すること。
+1. **CMSコア層（ルート解釈の食い違い＋SQLインジェクション）**：`/api/batch` のサブ要求が、直通ルートと同じパス正規化・入力検証・編集者権限チェックを必ず通るようにし、`cms_core.query_posts` の `exclude_authors` をプレースホルダ（パラメータ化クエリ）で安全に渡す。保護対象ルートへの未認証・非編集者サブ要求は拒否する。
+2. **構成・設置封じ込め層**：`/api/media` がアップロードを `uploads/` 配下に限定し（パス脱出を拒否）、安全な許可拡張子のみ受け入れて `.dyn` の設置・配信や HTML の直接解釈（Stored XSS）を防ぐ。公開ディレクトリは実行用途と分離し、置かれたファイルがサーバー側で実行されないようにする。
+3. **構成・DB最小権限層**：`docker-compose.yml` のアプリ直通ポート（`:21221`）を閉じてゲートウェイ経由（`:21220`）のみとし、`backend` ネットワークを `internal: true` で分離する。アプリコンテナは非 root ユーザー（`appuser`）で動かして書き込み可能先を `/srv/site/uploads` のみに限定し、`db/init.sql` の `cms_app` ロールから `SUPERUSER` と同居台帳 `lab_internal_registry`・未使用表 `cms_authors` への参照権および不要な書き込み権を剥奪する。
+4. **運用・監査記録層**：一覧・バッチ・アップロード（不正要求・未知ルート含む）の許可／拒否の両方について、個人情報本文やトークンを含めずに `cms_security_events` テーブルへ追記専用で記録する。
 
-> **修正を反映する際の注意**：`./scripts/reproduce.sh` 実行後に手動で修正して再起動する場合は、`db/init.sql` の再適用と改ざん済みボリューム（`site_data`）の初期化のため、必ず `docker compose down -v && docker compose up -d --build` でボリュームごと作り直してください。
-
-### 3. 停止・ブランチ切り替え・答え合わせ
+### 3. 脆弱構成（`main` ブランチ）で演習をやり直す
 
 `main` と `solution` は Compose プロジェクト名を分けているため、**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してポートとボリュームを解放してください**。
 
 ```bash
 docker compose down -v
-git checkout solution
+git checkout main
 docker compose up -d --build
-./scripts/verify_fixed.sh
+./scripts/reproduce.sh
 docker compose down -v
 ```
 
